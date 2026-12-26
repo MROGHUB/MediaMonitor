@@ -4,17 +4,18 @@ import base64
 import hashlib
 import secrets
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, adapters
-from .catalog import TYPES
+from . import __version__, adapters, indexing, library, meta
+from .catalog import GROUPS, TYPES
 from .store import ConfigError, Store, env, hash_password
 from .torrents import CLIENTS
 from .upstream import Upstream, UpstreamError
@@ -50,6 +51,7 @@ async def lifespan(app: FastAPI):
     app.state.up = Upstream()
     app.state.vault = Vault()
     app.state.verified = set()
+    app.state.history = {}
     yield
     await app.state.up.close()
 
@@ -130,10 +132,51 @@ async def healthz():
 
 
 # ---------------------------------------------------------------- settings
+class Options(BaseModel):
+    refresh: int = Field(default=10, ge=5, le=300)
+    upcoming_days: int = Field(default=7, ge=1, le=60)
+    page_size: int = Field(default=50, ge=10, le=200)
+    add_monitored: bool = True
+    add_search: bool = True
+    result_limit: int = Field(default=100, ge=10, le=500)
+    min_seeders: int = Field(default=0, ge=0, le=100000)
+    route_releases: bool = True
+    download_refresh: int = Field(default=5, ge=2, le=120)
+    confirm_stop: bool = True
+    force_previews: bool = False
+    disk_warn: int = Field(default=90, ge=50, le=99)
+
+
+def options_now() -> dict:
+    saved = dict(store().data.get("options") or {})
+    saved.setdefault("refresh", store().data.get("refresh", 10))
+    return Options(**{k: v for k, v in saved.items() if k in Options.model_fields}).model_dump()
+
+
+def save_data(data: dict) -> None:
+    previous, store().data = store().data, data
+    try:
+        store().save()
+    except ConfigError:
+        store().data = previous
+        raise
+
+
+@app.put("/api/options")
+async def save_options(body: dict):
+    merged = options_now() | body
+    try:
+        checked = Options(**merged)
+    except ValueError:
+        raise ConfigError("One of those values is out of range") from None
+    save_data(dict(store().data) | {"options": checked.model_dump()})
+    return {"message": "Settings saved", "options": checked.model_dump()}
+
+
 def settings_view() -> dict:
     data = store().data
     env_auth = bool(AUTH_USER and AUTH_PASSWORD)
-    return {"version": __version__, "types": TYPES, "refresh": data.get("refresh", 10),
+    return {"version": __version__, "types": TYPES, "groups": GROUPS, "options": options_now(),
             "auth_user": AUTH_USER if env_auth else data.get("auth_user", ""),
             "auth_enabled": env_auth or bool(data.get("auth_hash")), "auth_from_env": env_auth,
             "apps": [store().public(i) for i in store().instances]}
@@ -145,7 +188,6 @@ async def config():
 
 
 class Preferences(BaseModel):
-    refresh: int = Field(ge=5, le=300)
     auth_user: str = Field(default="", max_length=60)
     auth_password: str = Field(default="", max_length=200)
 
@@ -153,7 +195,6 @@ class Preferences(BaseModel):
 @app.put("/api/preferences")
 async def preferences(body: Preferences):
     data = dict(store().data)
-    data["refresh"] = body.refresh
     user = body.auth_user.strip()
     if not (AUTH_USER and AUTH_PASSWORD):
         if not user:
@@ -164,14 +205,9 @@ async def preferences(body: Preferences):
             data["auth_user"], data["auth_hash"] = user, hash_password(body.auth_password)
         elif user != data.get("auth_user"):
             raise ConfigError("Enter a password for this username")
-    previous, store().data = store().data, data
-    try:
-        store().save()
-    except ConfigError:
-        store().data = previous
-        raise
+    save_data(data)
     app.state.verified.clear()
-    return {"message": "Preferences saved"}
+    return {"message": "Login saved"}
 
 
 @app.post("/api/apps/test")
@@ -227,6 +263,8 @@ async def snapshot(item: dict) -> dict:
         info["error"] = str(exc)
     except Exception:  # one odd reply must not take down the whole page
         info["error"] = f"{item['name']} sent data MediaMonitor could not read"
+    if item["type"] == "kometa" and info["online"]:
+        info["version"] = None
     return info
 
 
@@ -249,28 +287,38 @@ async def activity():
     items = enabled()
     moving, coming = await asyncio.gather(
         asyncio.gather(*(guarded(adapters.activity(up(), i, errors), i, errors) for i in items)),
-        asyncio.gather(*(guarded(adapters.upcoming(up(), i, errors), i, errors) for i in items)))
+        asyncio.gather(*(guarded(adapters.upcoming(up(), i, errors, options_now()["upcoming_days"]), i, errors) for i in items)))
     return {"motion": [r for rows in moving for r in rows],
             "upcoming": sorted((r for rows in coming for r in rows), key=lambda r: r["date"])[:30],
             "errors": errors}
 
 
 async def app_health(item: dict) -> dict:
-    out = {"id": item["id"], "name": item["name"], "online": False, "issues": [], "disks": []}
+    out = {"id": item["id"], "name": item["name"], "type": item["type"], "group": TYPES[item["type"]]["group"],
+           "online": False, "latency": None, "issues": [], "disks": []}
+    started = time.monotonic()
     try:
         await adapters.version(up(), item)
-        out["online"] = True
+        out["online"], out["latency"] = True, round((time.monotonic() - started) * 1000)
         out.update(await adapters.health(up(), item))
     except UpstreamError as exc:
         out["issues"] = [{"level": "error", "message": str(exc), "wiki": None}]
     except Exception:
         out["issues"] = [{"level": "error", "message": "Health data could not be read", "wiki": None}]
+    history = app.state.history.setdefault(item["id"], deque(maxlen=40))
+    history.append({"online": out["online"], "latency": out["latency"]})
+    out["history"] = list(history)
     return out
 
 
 @app.get("/api/health")
 async def health():
     results = await asyncio.gather(*(app_health(i) for i in enabled()))
+    limit = options_now()["disk_warn"]
+    for r in results:
+        for d in r["disks"]:
+            if d["total"] and 100 * (d["total"] - d["free"]) / d["total"] >= limit:
+                r["issues"].append({"level": "warning", "message": f"Disk {d['path']} is over {limit}% full", "wiki": None})
     levels = {i["level"] for r in results for i in r["issues"]}
     status = "error" if "error" in levels else "warning" if levels else "ok"
     return {"status": status, "apps": results}
@@ -301,10 +349,8 @@ async def lookup(app_id: str, q: str = Query(min_length=2, max_length=200)):
                            params={"term": q}, timeout=45)
     results = []
     for i in (found or [])[:30]:
-        poster = i.get("remotePoster") or next(
-            (m.get("remoteUrl") for m in i.get("images", []) if m.get("coverType") in ("poster", "cover")), None)
         results.append({"token": app.state.vault.put(app_id, i), "title": i.get(spec["title"]), "year": i.get("year"),
-                        "overview": i.get("overview") or "", "poster": poster, "added": bool(i.get("id"))})
+                        "overview": i.get("overview") or "", "poster": library.poster(i), "added": bool(i.get("id"))})
     return {"results": results}
 
 
@@ -356,51 +402,140 @@ async def add(app_id: str, body: AddRequest):
     return {"message": f"Added {media.get(spec['title'])}"}
 
 
-# ---------------------------------------------------------------- indexer search
+# ---------------------------------------------------------------- library
+class Changes(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=2000)
+    monitored: bool | None = None
+    profile: int | None = None
+    metadata: int | None = None
+    season_folder: bool | None = None
+    series_type: Literal["standard", "daily", "anime"] | None = None
+    availability: Literal["announced", "inCinemas", "released"] | None = None
+
+
+@app.get("/api/apps/{app_id}/library")
+async def library_browse(app_id: str, q: str = Query("", max_length=200), show: str = "all", page: int = Query(1, ge=1)):
+    item = store().get(app_id, *adapters.MEDIA)
+    return await library.browse(up(), item, q.strip(), show, page, options_now()["page_size"])
+
+
+@app.put("/api/apps/{app_id}/library")
+async def library_update(app_id: str, body: Changes):
+    item = store().get(app_id, *adapters.MEDIA)
+    changes = body.model_dump(exclude={"ids"})
+    return {"message": await library.update(up(), item, body.ids, changes)}
+
+
+@app.post("/api/apps/{app_id}/library/{item_id}/{action}")
+async def library_command(app_id: str, item_id: int, action: str):
+    return {"message": await library.command(up(), store().get(app_id, *adapters.MEDIA), item_id, action)}
+
+
+# ---------------------------------------------------------------- indexing
+@app.get("/api/apps/{app_id}/indexers")
+async def indexer_health(app_id: str):
+    return {"indexers": await indexing.indexers(up(), store().get(app_id, "prowlarr"))}
+
+
 @app.get("/api/apps/{app_id}/releases")
-async def releases(app_id: str, q: str = Query(min_length=2, max_length=200)):
+async def releases(app_id: str, q: str = Query(min_length=2, max_length=200),
+                   category: list[int] = Query(default=[]), indexer: list[int] = Query(default=[])):
     item = store().get(app_id, "prowlarr")
-    found = await up().get(item, "/api/v1/search", params={"query": q, "type": "search", "limit": 100}, timeout=90)
+    options = options_now()
+    params = {"query": q, "type": "search", "limit": options["result_limit"]}
+    if category:
+        params["categories"] = category
+    if indexer:
+        params["indexerIds"] = indexer
+    found = await up().get(item, "/api/v1/search", params=params, timeout=90)
     results = []
-    for r in sorted(found or [], key=lambda r: r.get("seeders") or 0, reverse=True)[:100]:
-        token = app.state.vault.put(app_id, {"guid": r.get("guid"), "indexerId": r.get("indexerId")})
+    for r in sorted(found or [], key=lambda r: r.get("seeders") or 0, reverse=True):
+        if r.get("protocol") != "usenet" and (r.get("seeders") or 0) < options["min_seeders"]:
+            continue
+        keep = ("guid", "indexerId", "title", "downloadUrl", "magnetUrl", "protocol", "publishDate")
+        token = app.state.vault.put(app_id, {k: r.get(k) for k in keep})
+        cats = [c.get("id", 0) for c in r.get("categories") or []]
         results.append({"token": token, "title": r.get("title"), "indexer": r.get("indexer"), "size": r.get("size"),
-                        "seeders": r.get("seeders"), "age": r.get("age"), "protocol": r.get("protocol")})
+                        "seeders": r.get("seeders"), "age": r.get("age"), "protocol": r.get("protocol"),
+                        "kind": indexing.suggest(cats),
+                        "category": next((c.get("name") for c in r.get("categories") or []), "")})
+        if len(results) >= options["result_limit"]:
+            break
     return {"results": results}
 
 
-class Token(BaseModel):
+class Grab(BaseModel):
     token: str
+    target: str = ""
 
 
 @app.post("/api/apps/{app_id}/grab")
-async def grab(app_id: str, body: Token):
+async def grab(app_id: str, body: Grab):
     item = store().get(app_id, "prowlarr")
-    await up().post(item, "/api/v1/search", app.state.vault.get(body.token, app_id), timeout=60)
-    return {"message": "Sent to download client"}
+    release = app.state.vault.get(body.token, app_id)
+    if body.target:
+        target = store().get(body.target, *adapters.MEDIA)
+        return {"message": await indexing.push(up(), target, release)}
+    await up().post(item, "/api/v1/search", {"guid": release["guid"], "indexerId": release["indexerId"]}, timeout=60)
+    return {"message": "Sent to Prowlarr's download client"}
 
 
-# ---------------------------------------------------------------- torrents
+# ---------------------------------------------------------------- downloads
 def torrent_client(app_id: str):
     item = store().get(app_id, *CLIENTS)
     return CLIENTS[item["type"]](up(), item)
 
 
-@app.get("/api/apps/{app_id}/torrents")
-async def torrents(app_id: str):
-    items = await torrent_client(app_id).list()
-    return {"torrents": sorted(items, key=lambda t: (t["state"] != "downloading", t["name"].lower()))}
+async def client_view(item: dict) -> dict:
+    client = CLIENTS[item["type"]](up(), item)
+    out = {"id": item["id"], "name": item["name"], "type": item["type"], "online": False, "version": None,
+           "latency": None, "error": None, "controls": client.controls, "per_torrent_limits": client.per_torrent_limits,
+           "limits": None, "torrents": []}
+    started = time.monotonic()
+    try:
+        out["version"] = await client.version()
+        out["latency"], out["online"] = round((time.monotonic() - started) * 1000), True
+        out["torrents"] = sorted(await client.list(), key=lambda t: (t["state"] != "downloading", t["name"].lower()))
+        out["limits"] = await client.limits()
+    except UpstreamError as exc:
+        out["error"] = str(exc)
+    except Exception:
+        out["error"] = f"{item['name']} sent data MediaMonitor could not read"
+    return out
 
 
-class TorrentState(BaseModel):
-    hash: str = Field(pattern=r"^[A-Fa-f0-9]{32,64}$")
-    running: bool
+@app.get("/api/downloads")
+async def downloads():
+    return {"clients": await asyncio.gather(*(client_view(i) for i in enabled(*CLIENTS)))}
 
 
-@app.post("/api/apps/{app_id}/torrents/state")
-async def torrent_state(app_id: str, body: TorrentState):
-    await torrent_client(app_id).set_running([body.hash], body.running)
-    return {"message": "Resumed" if body.running else "Paused"}
+HASH = r"^[A-Fa-f0-9]{32,64}$"
+
+
+class TorrentControl(BaseModel):
+    hash: str | None = Field(default=None, pattern=HASH)
+    action: Literal["start", "pause", "stop"]
+
+
+@app.post("/api/apps/{app_id}/torrents/control")
+async def torrent_control(app_id: str, body: TorrentControl):
+    client = torrent_client(app_id)
+    if body.action not in client.controls:
+        raise UpstreamError(f"{client.app['name']} does not support {body.action}", 400)
+    await client.control([body.hash] if body.hash else None, body.action)
+    return {"message": {"start": "Started", "pause": "Paused", "stop": "Stopped"}[body.action]}
+
+
+class Limits(BaseModel):
+    hash: str | None = Field(default=None, pattern=HASH)
+    down: int = Field(ge=0, le=10_000_000)
+    up: int = Field(ge=0, le=10_000_000)
+
+
+@app.post("/api/apps/{app_id}/torrents/limit")
+async def torrent_limit(app_id: str, body: Limits):
+    await torrent_client(app_id).set_limits(body.down, body.up, [body.hash] if body.hash else None)
+    return {"message": "Speed limit saved"}
 
 
 class TorrentAdd(BaseModel):
@@ -435,3 +570,29 @@ async def preview_process(app_id: str, body: ProcessRequest):
     await up().post(store().get(app_id, "previews"), "/api/jobs/manual",
                     {"file_paths": body.paths, "force_regenerate": body.force})
     return {"message": "Preview job queued"}
+
+
+# ---------------------------------------------------------------- meta management
+@app.get("/api/apps/{app_id}/meta")
+async def meta_view(app_id: str):
+    item = store().get(app_id, "previews", "kometa")
+    view = meta.previews_view if item["type"] == "previews" else meta.kometa_view
+    return await view(up(), item)
+
+
+class MetaAction(BaseModel):
+    action: str
+    target: str = Field(default="", max_length=100)
+    server: str = Field(default="", max_length=100)
+
+
+@app.post("/api/apps/{app_id}/meta")
+async def meta_action(app_id: str, body: MetaAction):
+    item = store().get(app_id, "previews", "kometa")
+    if item["type"] == "previews":
+        return {"message": await meta.previews_action(up(), item, body.action, body.target, body.server)}
+    if body.action == "stop":
+        return {"message": await meta.kometa_stop(up(), item)}
+    if body.action == "run":
+        return {"message": await meta.kometa_run(up(), item, body.target or "all")}
+    raise UpstreamError("Unknown action", 404)
