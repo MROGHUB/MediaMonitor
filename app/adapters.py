@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+from . import meta
 from .torrents import CLIENTS
 from .upstream import Upstream, UpstreamError
 
@@ -32,11 +33,13 @@ def actions_for(kind: str, stats_extra: dict) -> list[dict]:
         return [a("rss-sync", "RSS sync")]
     if kind == "prowlarr":
         return [a("test-indexers", "Test indexers"), a("sync-apps", "Sync apps")]
+    if kind == "kometa":
+        return [a("stop", "Stop run")] if stats_extra.get("running") else [a("run-all", "Run Kometa")]
     if kind == "bazarr":
         return [a("subs-series", "Find episode subtitles"), a("subs-movies", "Find movie subtitles")]
     if kind == "previews":
         return [a("resume", "Resume") if stats_extra.get("paused") else a("pause", "Pause")]
-    return [a("resume-all", "Resume all"), a("pause-all", "Pause all")]
+    return [a("resume-all", "Start all"), a("pause-all", "Stop all")]
 
 
 async def safe(coro, errors: list, default=None):
@@ -52,6 +55,8 @@ async def version(up: Upstream, app: dict) -> str:
     kind = app["type"]
     if kind in CLIENTS:
         return await CLIENTS[kind](up, app).version()
+    if kind == "kometa":
+        return (await meta.kometa_status(up, app))["status"]
     if kind == "previews":
         data = await up.get(app, "/api/system/version", timeout=8)
         found = data.get("current_version") if isinstance(data, dict) else None
@@ -82,6 +87,11 @@ async def stats(up: Upstream, app: dict, errors: list) -> tuple[list, dict]:
                 stat("seeding", sum(t["state"] == "seeding" for t in items)),
                 stat("down", sum(t["down"] for t in items), unit="rate"),
                 stat("up", sum(t["up"] for t in items), unit="rate")], {}
+
+    if kind == "kometa":
+        data = await safe(meta.kometa_status(up, app), errors, {}) or {}
+        running = data.get("status") in ("running", "scheduled_waiting")
+        return [stat("state", (data.get("status") or "unknown").replace("_", " "))], {"running": running}
 
     if kind in MEDIA:
         api, resource = ARR_API[kind], MEDIA[kind]["resource"]
@@ -168,6 +178,11 @@ async def activity(up: Upstream, app: dict, errors: list) -> list[dict]:
         return [motion(app, w.get("current_title") or w.get("current_file"), round(w.get("progress_percent", 0), 1),
                        " ".join(filter(None, [w.get("speed"), w.get("eta") and f"{w['eta']} left"])))
                 for w in data.get("workers", []) if w.get("status") == "processing"]
+    if kind == "kometa":
+        data = await safe(meta.kometa_status(up, app), errors, {}) or {}
+        if data.get("status") != "running":
+            return []
+        return [motion(app, "Kometa run", 0, "running") | {"indeterminate": True}]
     if kind not in MEDIA and kind != "whisparr":
         return []
     query = {"sonarr": "includeSeries=true&includeEpisode=true", "radarr": "includeMovie=true",
@@ -182,12 +197,12 @@ async def activity(up: Upstream, app: dict, errors: list) -> list[dict]:
     return out
 
 
-async def upcoming(up: Upstream, app: dict, errors: list) -> list[dict]:
+async def upcoming(up: Upstream, app: dict, errors: list, days: int = 7) -> list[dict]:
     kind = app["type"]
     if kind not in MEDIA:
         return []
     start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    query = f"start={start:%Y-%m-%dT%H:%M:%SZ}&end={start + timedelta(days=7):%Y-%m-%dT%H:%M:%SZ}"
+    query = f"start={start:%Y-%m-%dT%H:%M:%SZ}&end={start + timedelta(days=days):%Y-%m-%dT%H:%M:%SZ}"
     query += {"sonarr": "&includeSeries=true", "lidarr": "&includeArtist=true",
               "readarr": "&includeAuthor=true"}.get(kind, "")
     out = []
@@ -217,6 +232,8 @@ async def health(up: Upstream, app: dict) -> dict:
         for t in await safe(CLIENTS[kind](up, app).list(), errors, []):
             if t["state"] == "error" or t["error"]:
                 add("warning", f"{t['name']}: {t['error'] or 'error'}")
+    elif kind == "kometa":
+        pass
     elif kind == "previews":
         data = await safe(up.get(app, "/api/system/config-health"), errors, {}) or {}
         for w in (data.get("config") or {}).get("warnings", []):
@@ -240,11 +257,14 @@ async def health(up: Upstream, app: dict) -> dict:
 
 async def run_action(up: Upstream, app: dict, action: str) -> str:
     kind, name = app["type"], app["name"]
-    label = next((a["label"] for a in actions_for(kind, {"paused": action == "resume"}) if a["id"] == action), None)
+    label = next((a["label"] for a in actions_for(kind, {"paused": action == "resume", "running": action == "stop"}) if a["id"] == action), None)
     if label is None:
         raise UpstreamError("Unknown action", 404)
     if kind in CLIENTS:
-        await CLIENTS[kind](up, app).set_running(None, action == "resume-all")
+        await CLIENTS[kind](up, app).control(None, "start" if action == "resume-all" else
+                                             "stop" if "stop" in CLIENTS[kind].controls else "pause")
+    elif kind == "kometa":
+        return await (meta.kometa_stop(up, app) if action == "stop" else meta.kometa_run(up, app, "all"))
     elif kind == "previews":
         await up.post(app, f"/api/processing/{action}", {})
     elif kind == "bazarr":
