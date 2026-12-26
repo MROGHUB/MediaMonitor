@@ -120,6 +120,9 @@ class Store:
                 value = old[key]
             if not value and field["required"]:
                 raise ConfigError(f"{field['label']} is required")
+            if key == "config_path" and value and (not value.lower().endswith((".yml", ".yaml"))
+                                                   or any(c in value for c in "\"'\n\r")):
+                raise ConfigError("The config file must be a .yml path without quotes")
             item[key] = value
         return item
 
