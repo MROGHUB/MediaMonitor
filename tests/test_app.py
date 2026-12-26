@@ -99,15 +99,20 @@ def test_releases(client):
 
 
 @pytest.mark.parametrize("kind", ["qbittorrent", "transmission", "deluge", "rtorrent"])
-def test_torrents(client, kind):
+def test_downloads(client, kind):
     app_id = add(client, kind)
-    first = client.get(f"/api/apps/{app_id}/torrents").json()["torrents"][0]
-    for running in (True, False):
-        body = {"hash": first["hash"], "running": running}
-        assert client.post(f"/api/apps/{app_id}/torrents/state", json=body, headers=H).status_code == 200
-    url = f"/api/apps/{app_id}/torrents/add"
-    assert client.post(url, json={"url": "magnet:?xt=urn:btih:abc"}, headers=H).status_code == 200
-    assert client.post(url, json={"url": "/etc/passwd"}, headers=H).status_code == 400
+    view = client.get("/api/downloads").json()["clients"][0]
+    assert view["online"] and view["limits"] is not None and view["torrents"], view
+    first = view["torrents"][0]
+    base = f"/api/apps/{app_id}/torrents"
+    for action in ("start", "pause", "stop"):
+        response = client.post(f"{base}/control", json={"hash": first["hash"], "action": action}, headers=H)
+        assert response.status_code == (200 if action in view["controls"] else 400), response.text
+    assert client.post(f"{base}/limit", json={"down": 100, "up": 0}, headers=H).status_code == 200
+    per = client.post(f"{base}/limit", json={"hash": first["hash"], "down": 5, "up": 5}, headers=H)
+    assert per.status_code == (200 if view["per_torrent_limits"] else 502)
+    assert client.post(f"{base}/add", json={"url": "magnet:?xt=urn:btih:abc"}, headers=H).status_code == 200
+    assert client.post(f"{base}/add", json={"url": "/etc/passwd"}, headers=H).status_code == 400
 
 
 def test_wrong_torrent_password(client):
@@ -123,7 +128,7 @@ def test_previews(client):
 
 
 def test_login_set_in_settings(client):
-    body = {"refresh": 30, "auth_user": "admin", "auth_password": "s3cret"}
+    body = {"auth_user": "admin", "auth_password": "s3cret"}
     assert client.put("/api/preferences", json=body, headers=H).status_code == 200
     assert client.get("/").status_code == 401
     assert client.get("/", auth=("admin", "nope")).status_code == 401
@@ -145,3 +150,67 @@ def test_environment_seeds_first_run(tmp_path, monkeypatch):
 def test_nested_error_message():
     body = [{"validationFailures": [{"errorMessage": "Indexer unreachable"}]}]
     assert _error_text(httpx.Response(400, json=body)) == "Indexer unreachable"
+
+
+@pytest.mark.parametrize("kind", ["sonarr", "radarr"])
+def test_library_browse_and_edit(client, kind):
+    app_id = add(client, kind)
+    url = f"/api/apps/{app_id}/library"
+    page = client.get(url).json()
+    assert len(page["items"]) == min(page["total"], 50) and page["total"] > 40 and page["profiles"]
+    assert client.get(url + "?q=07").json()["total"] >= 1
+    assert client.get(url + "?show=missing").json()["total"] < page["total"]
+    body = {"ids": [1, 2], "monitored": False, "profile": 4, "availability": "released", "series_type": "anime"}
+    assert client.put(url, json=body, headers=H).status_code == 200
+    sent = json.loads(CALLS[-1][2])
+    assert CALLS[-1][0] == "PUT" and CALLS[-1][1].endswith("/editor") and sent["monitored"] is False
+    assert ("seriesType" in sent) == (kind == "sonarr") and ("minimumAvailability" in sent) == (kind == "radarr")
+    assert client.put(url, json={"ids": [1]}, headers=H).status_code == 400
+    assert client.post(f"{url}/1/search", headers=H).status_code == 200
+    assert client.post(f"{url}/1/delete", headers=H).status_code == 404
+
+
+def test_release_goes_to_the_matching_app(client):
+    prowlarr, radarr = add(client, "prowlarr"), add(client, "radarr")
+    assert client.get(f"/api/apps/{prowlarr}/indexers").json()["indexers"][0]["name"]
+    result = client.get(f"/api/apps/{prowlarr}/releases?q=demo&category=2000&indexer=1").json()["results"][0]
+    assert result["kind"] == "radarr"
+    body = {"token": result["token"], "target": radarr}
+    response = client.post(f"/api/apps/{prowlarr}/grab", json=body, headers=H)
+    assert response.json()["message"] == "Sent to Radarr", response.text
+    assert CALLS[-1][1] == "radarr/api/v3/release/push" and "downloadUrl" in json.loads(CALLS[-1][2])
+
+
+def test_declined_release_reports_why(client):
+    import asyncio
+    from app import indexing
+    from app.upstream import UpstreamError
+    target = {"id": "x", "type": "radarr", "name": "Radarr", "url": "http://radarr", "api_key": "test-key"}
+    with pytest.raises(UpstreamError, match="Not in library"):
+        asyncio.run(indexing.push(Upstream(httpx.MockTransport(handler)), target,
+                                  {"title": "Unwanted", "protocol": "torrent", "magnetUrl": "magnet:?x"}))
+
+
+def test_meta_tools(client):
+    previews, kometa = add(client, "previews"), add(client, "kometa", config_path="/config/my config.yml")
+    view = client.get(f"/api/apps/{previews}/meta").json()
+    assert view["libraries"] and view["schedules"] and view["jobs"]
+    for body in ({"action": "scan", "target": "1", "server": "plex1"}, {"action": "schedule", "target": "nightly"},
+                 {"action": "cancel", "target": "abc123"}, {"action": "clear"}):
+        assert client.post(f"/api/apps/{previews}/meta", json=body, headers=H).status_code == 200
+    bad = {"action": "cancel", "target": "../settings"}
+    assert client.post(f"/api/apps/{previews}/meta", json=bad, headers=H).status_code == 404
+    assert "Demo Kometa" in client.get(f"/api/apps/{kometa}/meta").json()["log"]
+    run = {"action": "run", "target": "overlays"}
+    assert client.post(f"/api/apps/{kometa}/meta", json=run, headers=H).status_code == 200
+    command = json.loads(CALLS[-1][2])["command"]
+    assert command == "python kometa.py --run --overlays-only --config '/config/my config.yml'"
+    evil = {"action": "run", "target": "; rm -rf /"}
+    assert client.post(f"/api/apps/{kometa}/meta", json=evil, headers=H).status_code == 400
+    assert client.post("/api/apps", json=payload("kometa", config_path='x" -c "y.yml'), headers=H).status_code == 400
+
+
+def test_options_are_saved_and_checked(client):
+    assert client.put("/api/options", json={"page_size": 10}, headers=H).status_code == 200
+    assert client.get("/api/config").json()["options"]["page_size"] == 10
+    assert client.put("/api/options", json={"page_size": 1}, headers=H).status_code == 400
