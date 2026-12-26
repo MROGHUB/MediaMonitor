@@ -1,6 +1,6 @@
 # MediaMonitor
 
-> **Note:** MediaMonitor is a personal project built for my own setup and shared as-is. You're welcome to use it, though it isn't maintained as a general-purpose product.
+> **Note:** MediaMonitor is a personal project built for my own setup and shared as-is. You're welcome to use it, though it isn't maintained as a general-purpose product. My best attempt at creating release versions early and current have been tagged.
 
 Control your entire media stack from one web page. Watch download speeds, search indexers, browse libraries, and check app health without bouncing between tabs.
 
