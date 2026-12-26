@@ -16,6 +16,29 @@ Control your entire media stack from one web page. Watch download speeds, search
 - **Health** — Check app status, response times, and disk space.
 - **Settings** — Connect apps, configure login protection, and customize behavior.
 
+## Screenshots
+
+All shown with example data. Click an image to enlarge it.
+
+<table>
+<tr>
+<td width="50%" valign="top"><b>Media Management</b><br><a href="docs/screenshots/media-management.png"><img src="docs/screenshots/media-management.png" alt="Media Management page, shown with example data"></a></td>
+<td width="50%" valign="top"><b>Add new media</b><br><a href="docs/screenshots/media-add.png"><img src="docs/screenshots/media-add.png" alt="Add new media page, shown with example data"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Indexing</b><br><a href="docs/screenshots/indexing.png"><img src="docs/screenshots/indexing.png" alt="Indexing page, shown with example data"></a></td>
+<td width="50%" valign="top"><b>Downloads</b><br><a href="docs/screenshots/downloads.png"><img src="docs/screenshots/downloads.png" alt="Downloads page, shown with example data"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Meta Management: Preview Generator</b><br><a href="docs/screenshots/meta-previews.png"><img src="docs/screenshots/meta-previews.png" alt="Meta Management: Preview Generator page, shown with example data"></a></td>
+<td width="50%" valign="top"><b>Meta Management: Kometa</b><br><a href="docs/screenshots/meta-kometa.png"><img src="docs/screenshots/meta-kometa.png" alt="Meta Management: Kometa page, shown with example data"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Health</b><br><a href="docs/screenshots/health.png"><img src="docs/screenshots/health.png" alt="Health page, shown with example data"></a></td>
+<td width="50%" valign="top"><b>Settings</b><br><a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="Settings page, shown with example data"></a></td>
+</tr>
+</table>
+
 ## Supported apps
 
 Connect only what you run. You can add multiple instances of the same app (for example, a second Radarr for 4K).
@@ -40,6 +63,15 @@ Connect only what you run. You can add multiple instances of the same app (for e
 
 The image is published directly to GitHub Container Registry (`ghcr.io`), so there's nothing to build or import. You just need [Docker](https://docs.docker.com/get-started/get-docker/) with Docker Compose.
 
+| What | Link or command |
+|---|---|
+| Image | `ghcr.io/mroghub/mediamonitor:latest` |
+| Image page and versions | [github.com/MROGHUB/MediaMonitor/pkgs/container/mediamonitor](https://github.com/MROGHUB/MediaMonitor/pkgs/container/mediamonitor) |
+| Pull the image | `docker pull ghcr.io/mroghub/mediamonitor:latest` |
+| Compose file | [docker-compose.yml](https://raw.githubusercontent.com/MROGHUB/MediaMonitor/main/docker-compose.yml) |
+
+### Option 1: Docker Compose (recommended)
+
 1. Create a folder named `mediamonitor`.
 2. Download [docker-compose.yml](https://raw.githubusercontent.com/MROGHUB/MediaMonitor/main/docker-compose.yml) into it (right-click → **Save link as**).
 3. Open a terminal in that folder and start the container:
@@ -47,6 +79,14 @@ The image is published directly to GitHub Container Registry (`ghcr.io`), so the
    docker compose up -d
    ```
 4. Open `http://SERVER-IP:8585` in your browser, replacing `SERVER-IP` with the IP address of the host running Docker.
+
+### Option 2: One command
+
+If you don't use Docker Compose, run this, then open `http://SERVER-IP:8585`:
+
+```bash
+docker run -d --name mediamonitor --restart unless-stopped -p 8585:8585 -e PUID=1000 -e PGID=1000 -v mediamonitor-data:/data ghcr.io/mroghub/mediamonitor:latest
+```
 
 ## Connect your apps
 
